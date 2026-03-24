@@ -362,26 +362,17 @@ export async function reviewPr(opts: {
     });
     await resourceLoader.reload();
     const { skills, diagnostics: skillDiagnostics } = resourceLoader.getSkills();
-    if (skills.length > 0) {
-      logger.info(`Discovered ${skills.length} repository skill(s)`);
-      for (const skill of skills) {
-        logger.info(`Found skill: ${skill.name} (${skill.filePath})`);
-      }
-    }
-    for (const diagnostic of skillDiagnostics) {
-      const path = diagnostic.path ? ` (${diagnostic.path})` : "";
-      logger.warn(`Skill diagnostic: ${diagnostic.message}${path}`);
-    }
+    skills.forEach((s) => logger.info(`Found skill: ${s.name} (${s.filePath})`));
+    skillDiagnostics.forEach((d) => logger.warn(`Skill diagnostic: ${d.message}${d.path ? ` (${d.path})` : ""}`));
+    if (skills.length > 0) logger.info(`Discovered ${skills.length} repository skill(s)`);
 
     let submittedReview: ReviewOutput | null = null;
-    let submitReviewCalls = 0;
     const submitReviewTool: ToolDefinition = {
       name: "submit_review",
       label: "Submit Review",
       description: "Submit the final structured review after the analysis is complete.",
       parameters: SUBMIT_REVIEW_SCHEMA,
       execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
-        submitReviewCalls++;
         if (submittedReview) {
           logger.warn("Agent called submit_review more than once; ignoring duplicate submission");
           return {
@@ -435,19 +426,15 @@ export async function reviewPr(opts: {
       if (typeof args === "string") return args.slice(0, 200);
       const obj = args as Record<string, unknown> | undefined;
       if (!obj) return "";
-      // bash tool: show the command, strip workspace prefix
+
       if (obj.command) {
         return String(obj.command)
           .replace(new RegExp(`cd ${workspacePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} && `), "")
           .slice(0, 200);
       }
-      // grep/find: show pattern + path
-      if (obj.pattern) {
-        const path = obj.path ? ` in ${obj.path}` : "";
-        return `${obj.pattern}${path}`;
-      }
-      // read/ls: show the path
+      if (obj.pattern) return `${obj.pattern}${obj.path ? ` in ${obj.path}` : ""}`;
       if (obj.path || obj.file_path) return String(obj.path ?? obj.file_path);
+
       return JSON.stringify(obj).slice(0, 200);
     }
 
@@ -456,7 +443,7 @@ export async function reviewPr(opts: {
       if (typeof result === "string") return result;
       const obj = result as Record<string, unknown> | undefined;
       if (!obj) return "";
-      // pi-sdk wraps results as {content: [{type: "text", text: "..."}]}
+
       const content = obj.content as Array<{ type?: string; text?: string }> | undefined;
       if (Array.isArray(content)) {
         return content
@@ -464,24 +451,27 @@ export async function reviewPr(opts: {
           .map((c) => c.text)
           .join("\n");
       }
+
       return JSON.stringify(result)?.slice(0, 500) ?? "";
     }
 
     session.subscribe((event) => {
       switch (event.type) {
         case "agent_start":
-          onEvent?.({ type: "agent_start" });
-          break;
         case "agent_end":
-          onEvent?.({ type: "agent_end" });
+        case "message_start":
+          onEvent?.({ type: event.type === "message_start" ? "thinking" : event.type });
           break;
+
         case "turn_start":
           turnCount++;
           onEvent?.({ type: "turn_start", turnIndex: turnCount });
           break;
+
         case "turn_end":
           onEvent?.({ type: "turn_end", turnIndex: turnCount });
           break;
+
         case "tool_execution_start":
           toolCallCount++;
           onEvent?.({
@@ -490,6 +480,7 @@ export async function reviewPr(opts: {
             toolArgs: formatToolArgs(event.toolName, event.args),
           });
           break;
+
         case "tool_execution_end":
           onEvent?.({
             type: "tool_end",
@@ -498,18 +489,13 @@ export async function reviewPr(opts: {
             result: formatToolResult(event.result),
           });
           break;
-        case "message_start":
-          onEvent?.({ type: "thinking" });
-          break;
+
         case "message_update": {
           const msgEvent = (event as Record<string, unknown>).assistantMessageEvent as
             { type: string; delta?: string } | undefined;
           if (!msgEvent?.delta) break;
-          if (msgEvent.type === "text_delta") {
-            onEvent?.({ type: "text_delta", delta: msgEvent.delta });
-          } else if (msgEvent.type === "thinking_delta") {
-            onEvent?.({ type: "thinking_delta", delta: msgEvent.delta });
-          }
+          const eventType = msgEvent.type === "text_delta" ? "text_delta" : "thinking_delta";
+          onEvent?.({ type: eventType, delta: msgEvent.delta });
           break;
         }
       }
@@ -525,24 +511,11 @@ export async function reviewPr(opts: {
     }
 
     if (!submittedReview) {
-      const rawText = session.getLastAssistantText() ?? "";
-      if (rawText) {
-        logger.debug(`Last assistant text without submit_review (first 500 chars): ${rawText.slice(0, 500)}`);
-      } else {
-        const messages = (session as unknown as { state: { messages: unknown[] } }).state?.messages;
-        const lastMsg = messages?.[messages.length - 1];
-        logger.debug(`Last message: ${JSON.stringify(lastMsg)?.slice(0, 500)}`);
-      }
-      if (submitReviewCalls > 0) {
-        throw new Error("Agent called submit_review but did not provide a valid review payload");
-      }
+      logger.debug(`No submit_review call. Last text: ${session.getLastAssistantText()?.slice(0, 500)}`);
       throw new Error("Agent did not call submit_review");
     }
 
     const review = submittedReview as ReviewOutput;
-    if (submitReviewCalls > 1) {
-      logger.warn(`Agent called submit_review ${submitReviewCalls} times; using the first valid submission`);
-    }
     logger.info(
       `Captured ${review.findings.length} finding(s), verdict: ${review.overall_correctness}`,
     );
@@ -551,60 +524,27 @@ export async function reviewPr(opts: {
     logger.info(`Review complete (${review.findings.length} finding(s))`);
 
     // Aggregate usage from all assistant messages
-    interface MsgUsage {
-      input: number;
-      output: number;
-      cacheRead: number;
-      cacheWrite: number;
-      totalTokens: number;
-      cost: { total: number };
-    }
-    interface AssistantMsg {
-      role: string;
-      usage?: MsgUsage;
-    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const allMessages = (session as any).state?.messages ?? [];
+    const assistantMsgs = allMessages.filter((m: any) => m.role === "assistant" && m.usage);
 
-    const allMessages = (
-      session as unknown as { state: { messages: AssistantMsg[] } }
-    ).state?.messages ?? [];
-
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheWriteTokens = 0;
-    let totalTokens = 0;
-    let cost = 0;
-
-    for (const msg of allMessages) {
-      if (msg.role === "assistant" && msg.usage) {
-        inputTokens += msg.usage.input ?? 0;
-        outputTokens += msg.usage.output ?? 0;
-        cacheReadTokens += msg.usage.cacheRead ?? 0;
-        cacheWriteTokens += msg.usage.cacheWrite ?? 0;
-        totalTokens += msg.usage.totalTokens ?? 0;
-        cost += msg.usage.cost?.total ?? 0;
-      }
-    }
-
-    const metrics: ReviewMetrics = {
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      totalTokens,
-      cost,
-      turns: turnCount,
-      toolCalls: toolCallCount,
+    const metrics: ReviewMetrics = assistantMsgs.reduce((acc: ReviewMetrics, msg: any) => ({
+      ...acc,
+      inputTokens: acc.inputTokens + (msg.usage.input ?? 0),
+      outputTokens: acc.outputTokens + (msg.usage.output ?? 0),
+      cacheReadTokens: acc.cacheReadTokens + (msg.usage.cacheRead ?? 0),
+      cacheWriteTokens: acc.cacheWriteTokens + (msg.usage.cacheWrite ?? 0),
+      totalTokens: acc.totalTokens + (msg.usage.totalTokens ?? 0),
+      cost: acc.cost + (msg.usage.cost?.total ?? 0),
+    }), {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+      totalTokens: 0, cost: 0, turns: turnCount, toolCalls: toolCallCount,
       durationSeconds: Math.round(durationSeconds),
-    };
+    } as ReviewMetrics);
+
     printMetrics(metrics);
 
-    let metricsFooter: string | null = null;
-    if (includeMetricsFooter) {
-      metricsFooter = formatMetricsMarkdown(metrics);
-    }
-
-    return { review, metricsFooter };
+    return { review, metricsFooter: includeMetricsFooter ? formatMetricsMarkdown(metrics) : null };
   } finally {
     // Restore mutated env vars
     for (const [key, val] of Object.entries(envSnapshot)) {
